@@ -118,8 +118,13 @@ after a retry counts again. Transient failures still being retried are excluded.
 The Dashboard also renders bounded totals and attention cards for technical
 duplicate decisions, publication-repeat decisions, and storage-caption sync
 failures. Duplicate and repeat cards invoke their existing revision/idempotent
-commands; cancellation leaves media intact. Ingests is a read-only, newest-first
-50-row cursor list and refreshes only its first page. Settings edits or creates
+commands; cancellation leaves media intact. Ingests is a newest-first 50-row
+cursor list and refreshes only its first page. Eligible terminal failures show
+Retry. The authenticated, revision-fenced command restarts source processing in
+a fresh workspace while keeping the ingest ID, source metadata and requested
+publication intent. It retains old terminal jobs and prevents duplicate retries;
+active work, permanent failures and existing storage/publication effects are
+excluded. Settings edits or creates
 the one target channel through the optimistic `updated_at` API fence, including
 the IANA time zone and cadence window. Media is a bounded 50-row catalogue: its
 exact lookup accepts one media/ingest UUID, normalized source URL including any

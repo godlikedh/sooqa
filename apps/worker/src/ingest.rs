@@ -533,7 +533,7 @@ async fn download_source(
         }
     };
 
-    let workspace = match MediaWorkspace::create(work_root, ingest_request_id).await {
+    let workspace = match MediaWorkspace::create(work_root, request.workspace_id).await {
         Ok(workspace) => workspace,
         Err(error) => {
             return fail_download(

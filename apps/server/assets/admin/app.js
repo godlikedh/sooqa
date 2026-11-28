@@ -42,10 +42,11 @@
   const $ = (id) => document.getElementById(id);
 
   class UiError extends Error {
-    constructor(message, status) {
+    constructor(message, status, requestId) {
       super(message);
       this.name = "UiError";
       this.status = status;
+      this.requestId = requestId || null;
     }
   }
 
@@ -376,7 +377,11 @@
       const contentType = response.headers.get("content-type") || "";
       const payload = contentType.includes("json") ? await response.json() : null;
       if (!isCurrentAuth(auth)) throw new SupersededRequest();
-      throw new UiError(payload?.error?.message || `Request failed (${response.status}).`, response.status);
+      throw new UiError(
+        payload?.error?.message || `Request failed (${response.status}).`,
+        response.status,
+        payload?.error?.request_id || response.headers.get("x-request-id"),
+      );
     }
     return response;
   }
@@ -638,6 +643,45 @@
     return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
   }
 
+  function requestIdSuffix(error) {
+    return error instanceof UiError && error.requestId ? ` Request ID: ${error.requestId}.` : "";
+  }
+
+  async function retryIngest(item) {
+    const viewContext = currentViewContext("ingests");
+    try {
+      await api(`/api/v1/ingests/${encodeURIComponent(item.id)}/retry`, {
+        method: "POST",
+        body: JSON.stringify({ expected_updated_at: item.updated_at }),
+      });
+    } catch (error) {
+      if (!isCurrentView(viewContext) && !isAuthRejection(error)) return;
+      if (error instanceof UiError && error.status === 409) {
+        showToast(`Ingest changed before retry. Refreshing the list.${requestIdSuffix(error)}`, true);
+        try {
+          await loadIngests(null, viewContext, true);
+        } catch (refreshError) {
+          if (isCurrentView(viewContext) && !(refreshError instanceof SupersededRequest)) {
+            showToast(`Ingest changed, but the list could not be refreshed.${requestIdSuffix(refreshError)}`, true);
+          }
+        }
+        return;
+      }
+      showToast(`Could not retry this ingest.${requestIdSuffix(error)}`, true);
+      return;
+    }
+
+    if (!isCurrentView(viewContext)) return;
+    showToast("Ingest retry requested.");
+    try {
+      await loadIngests(null, viewContext, true);
+    } catch (error) {
+      if (isCurrentView(viewContext) && !(error instanceof SupersededRequest)) {
+        showToast(`Retry requested, but the ingest list could not be refreshed.${requestIdSuffix(error)}`, true);
+      }
+    }
+  }
+
   function renderIngests(data) {
     const rows = $("ingest-rows");
     clear(rows);
@@ -645,7 +689,7 @@
     if (!items.length) {
       const row = document.createElement("tr");
       const cell = node("td", "empty-state", "No ingests found.");
-      cell.colSpan = 7;
+      cell.colSpan = 8;
       row.append(cell);
       rows.append(row);
     }
@@ -670,6 +714,11 @@
       if (item.storage_url) result.append(result.firstChild ? node("span", "muted", " · ") : document.createTextNode(""), link(item.storage_url, "Telegram"));
       appendIngestCell(row, result);
       appendIngestCell(row, [item.error_code, item.error_message].filter(Boolean).join(": "));
+      const retry = item.can_retry === true
+        ? actionButton("Retry", () => retryIngest(item))
+        : node("span", "muted", "—");
+      if (item.can_retry === true) retry.setAttribute("aria-label", `Retry ingest ${formatId(item.id)}`);
+      appendIngestCell(row, retry);
       rows.append(row);
     }
     const next = $("ingests-next");

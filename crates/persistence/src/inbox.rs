@@ -10,7 +10,7 @@ use sooqa_inbox::{
     AssetNormalization, Ingest, IngestCursor, IngestData, IngestDataError, IngestFinalization,
     IngestKind, IngestListItem, IngestPage, IngestProbe, IngestStateError, IngestStatus,
     IngestSubmission, RequestedAction, SourceDownload, SourceInspection, SourceMediaKind,
-    SubmittedVia,
+    SubmittedVia, ingest_failure_can_retry,
 };
 use sooqa_jobs::{Job, JobCommand, JobLease, NewJob};
 use sooqa_library::{
@@ -247,10 +247,28 @@ impl InboxRepository {
         }
         let rows = sqlx::query_as::<_, IngestListRow>(
             r#"
-            SELECT i.id, i.source_url, i.page_url, i.requested_action, i.state,
+            SELECT i.id, i.input_kind, i.source_url, i.page_url, i.requested_action, i.state,
                    i.created_at, i.updated_at, i.completed_at, i.media_id,
                    i.error_code, i.error_message,
-                   m.telegram_storage_chat_id, m.telegram_storage_message_id
+                   m.telegram_storage_chat_id, m.telegram_storage_message_id,
+                   (CASE
+                       WHEN i.input_kind = 'url' THEN btrim(COALESCE(i.source_url, '')) <> ''
+                       WHEN i.input_kind = 'telegram_message' THEN btrim(COALESCE(
+                           i.input_json #>> '{source,telegram_file_id}',
+                           i.input_json->>'telegram_file_id',
+                           ''
+                       )) <> ''
+                       ELSE FALSE
+                   END) AS has_durable_source,
+                   NOT EXISTS (
+                       SELECT 1 FROM queue.jobs AS j
+                       WHERE j.state IN ('queued', 'running')
+                         AND j.kind <> 'cleanup_workspace'
+                         AND j.payload->>'ingest_id' = i.id::text
+                   ) AS retry_jobs_clear,
+                   NOT EXISTS (
+                       SELECT 1 FROM posts AS p WHERE p.origin_ingest_id = i.id
+                   ) AS retry_posts_clear
             FROM ingests AS i
             LEFT JOIN media AS m ON m.id = i.media_id
             WHERE ($1::timestamptz IS NULL OR (i.created_at, i.id) < ($1, $2))
@@ -281,6 +299,97 @@ impl InboxRepository {
         .fetch_one(&self.pool)
         .await?;
         u64::try_from(count).map_err(|_| InboxRepositoryError::InvalidCount)
+    }
+
+    /// Restart a terminal ingest after a known transient pre-storage failure.
+    /// The caller must provide the timestamp read with the admin card. A new
+    /// workspace generation isolates delayed cleanup and all persisted stage
+    /// artifacts are rebuilt from the durable source.
+    pub async fn retry_failed_ingest(
+        &self,
+        id: Uuid,
+        expected_updated_at: OffsetDateTime,
+    ) -> Result<Ingest, InboxRepositoryError> {
+        let mut transaction = self.pool.begin().await?;
+
+        // Failed retry candidates have no media row, so workspace cleanup uses
+        // the ingest ID as its advisory fence. Lock it before the ingest row,
+        // matching cleanup's workspace-then-ingest ordering.
+        lock_workspace_fence(&mut transaction, id).await?;
+        let mut request = load_request(&mut transaction, id).await?;
+        if request.updated_at != expected_updated_at {
+            return Err(InboxRepositoryError::RetryConflict);
+        }
+        if !request.can_retry() {
+            return Err(InboxRepositoryError::RetryNotAllowed(request.status));
+        }
+
+        let retry_blocked = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM queue.jobs AS j
+                WHERE j.state IN ('queued', 'running')
+                  AND j.kind <> 'cleanup_workspace'
+                  AND j.payload->>'ingest_id' = $1
+            ) OR EXISTS (
+                SELECT 1 FROM posts AS p WHERE p.origin_ingest_id = $2
+            )
+            "#,
+        )
+        .bind(id.to_string())
+        .bind(id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if retry_blocked {
+            return Err(InboxRepositoryError::RetryNotAllowed(request.status));
+        }
+
+        let previous_workspace_id = request.workspace_id;
+        let current =
+            OffsetDateTime::now_utc().max(request.updated_at + time::Duration::microseconds(1));
+
+        // Static stage dedupe keys identify one normal pipeline. Retain each
+        // terminal history row while freeing those keys for this new run.
+        sqlx::query(
+            r#"
+            UPDATE queue.jobs
+            SET dedupe_key = NULL
+            WHERE kind IN (
+                'inspect_source', 'download_source', 'probe_asset',
+                'normalize_asset', 'compute_fingerprint', 'finalize_ingest'
+            )
+              AND payload->>'ingest_id' = $1
+              AND state IN ('succeeded', 'failed', 'cancelled')
+            "#,
+        )
+        .bind(id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+
+        request.workspace_id = Uuid::now_v7();
+        request.media_id = None;
+        request.duplicate_evidence = None;
+        clear_retry_pipeline_artifacts(&mut request)?;
+        // This is the dedicated revision-fenced admin transition out of a
+        // terminal state. Worker transitions remain unable to reopen failure.
+        request.status = IngestStatus::Queued;
+        request.error_code = None;
+        request.error_message = None;
+        request.completed_at = None;
+        request.updated_at = current;
+        update_ingest_state(&mut transaction, &request).await?;
+
+        match request.kind {
+            IngestKind::Url => insert_inspect_job(&mut transaction, &request).await?,
+            IngestKind::TelegramMessage => insert_probe_job(&mut transaction, &request).await?,
+            IngestKind::Upload => {
+                return Err(InboxRepositoryError::RetryNotAllowed(request.status));
+            }
+        }
+        enqueue_workspace_cleanup(&mut transaction, id, previous_workspace_id, current).await?;
+
+        transaction.commit().await?;
+        Ok(request)
     }
 
     pub async fn count_duplicate_pending(&self) -> Result<u64, InboxRepositoryError> {
@@ -1919,6 +2028,13 @@ fn clear_pipeline_artifacts(request: &mut Ingest) -> Result<(), InboxRepositoryE
     request.set_input_data(data).map_err(InboxRepositoryError::InputEnvelope)
 }
 
+fn clear_retry_pipeline_artifacts(request: &mut Ingest) -> Result<(), InboxRepositoryError> {
+    clear_pipeline_artifacts(request)?;
+    let mut data = request.input_data().map_err(InboxRepositoryError::InputEnvelope)?;
+    data.duplicate_decision = None;
+    request.set_input_data(data).map_err(InboxRepositoryError::InputEnvelope)
+}
+
 fn request_media_kind(request: &Ingest) -> Result<Option<SourceMediaKind>, InboxRepositoryError> {
     Ok(request.input_data().map_err(InboxRepositoryError::InputEnvelope)?.media_kind())
 }
@@ -2194,6 +2310,7 @@ impl IngestRow {
 #[derive(Debug, FromRow)]
 struct IngestListRow {
     id: Uuid,
+    input_kind: String,
     source_url: Option<String>,
     page_url: Option<String>,
     requested_action: String,
@@ -2206,18 +2323,35 @@ struct IngestListRow {
     error_message: Option<String>,
     telegram_storage_chat_id: Option<i64>,
     telegram_storage_message_id: Option<i64>,
+    has_durable_source: bool,
+    retry_jobs_clear: bool,
+    retry_posts_clear: bool,
 }
 
 impl IngestListRow {
     fn into_item(self) -> Result<IngestListItem, InboxRepositoryError> {
+        let kind = IngestKind::try_from(self.input_kind.as_str())
+            .map_err(InboxRepositoryError::UnknownIngestKind)?;
+        let status = IngestStatus::try_from(self.state.as_str())
+            .map_err(InboxRepositoryError::UnknownIngestStatus)?;
+        let can_retry = self.has_durable_source
+            && self.retry_jobs_clear
+            && self.retry_posts_clear
+            && ingest_failure_can_retry(
+                kind,
+                status,
+                self.media_id,
+                self.error_code.as_deref(),
+                self.error_message.as_deref(),
+            );
         Ok(IngestListItem {
             id: self.id,
+            can_retry,
             source_url: self.source_url,
             page_url: self.page_url,
             requested_action: RequestedAction::try_from(self.requested_action.as_str())
                 .map_err(InboxRepositoryError::UnknownRequestedAction)?,
-            status: IngestStatus::try_from(self.state.as_str())
-                .map_err(InboxRepositoryError::UnknownIngestStatus)?,
+            status,
             created_at: self.created_at,
             updated_at: self.updated_at,
             completed_at: self.completed_at,
@@ -2398,6 +2532,10 @@ pub enum InboxRepositoryError {
     IdempotencyConflict { key: String },
     #[error("ingest {0} was not found")]
     ResourceMissing(Uuid),
+    #[error("ingest changed since the admin loaded it")]
+    RetryConflict,
+    #[error("ingest cannot be safely retried from status {0:?}")]
+    RetryNotAllowed(IngestStatus),
     #[error("ingest request {0} has no source URL")]
     MissingSourceUrl(Uuid),
     #[error("ingest {0} has no media ID")]

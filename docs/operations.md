@@ -132,7 +132,14 @@ configured API token when prompted; it is kept only in that browser session
 and can be removed with `Forget token`. The Dashboard loads
 only the bounded dashboard response and invokes the existing duplicate and
 publication-decision commands. Ingests loads 50 rows at a time and its refresh
-button returns to the first page; it has no retry or job controls. Settings
+button returns to the first page. Eligible terminal failures have a `Retry`
+button backed by `POST /api/v1/ingests/{id}/retry` with `expected_updated_at`
+from the card. It starts a fresh workspace and source-processing job, retaining
+the ingest ID, requested action, and old terminal jobs. A stale click returns
+409 and refreshes the list. Automatic retries already in progress, permanent
+source/format failures, and storage/publication outcomes requiring reconciliation
+are excluded. Retrying does not override source limits or guarantee that an
+unavailable upstream source has recovered. Settings
 loads disabled channels too, edits one selected target with its `updated_at`
 fence, and reloads after a stale or ambiguous configuration conflict.
 
