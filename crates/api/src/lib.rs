@@ -76,6 +76,7 @@ pub fn router(settings: ApiSettings, state: ApiState) -> Router {
         .route("/api/v1/ingests/{id}", get(get_ingest))
         .route("/api/v1/ingests/{id}/accept-duplicate", post(accept_duplicate))
         .route("/api/v1/ingests/{id}/force-save", post(force_save))
+        .route("/api/v1/ingests/{id}/retry", post(retry_ingest))
         .merge(library::routes())
         .merge(publisher::routes())
         .merge(admin::routes())
@@ -197,6 +198,23 @@ async fn get_ingest(
         })?;
 
     Ok((StatusCode::OK, Json(IngestResponse::from_ingest(&request))))
+}
+
+async fn retry_ingest(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Result<JsonExtractor<RetryIngestRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<IngestResponse>), ApiError> {
+    authorize(&state.api_token, &headers).await?;
+    let JsonExtractor(payload) =
+        body.map_err(|rejection| map_json_rejection(rejection, &headers))?;
+    let ingest = state
+        .inbox
+        .retry_failed_ingest(id, payload.expected_updated_at)
+        .await
+        .map_err(|error| map_repository_error(error, &headers))?;
+    Ok((StatusCode::ACCEPTED, Json(IngestResponse::from_ingest(&ingest))))
 }
 
 async fn force_save(
@@ -350,6 +368,16 @@ fn map_validation_error(error: IngestValidationError, headers: &HeaderMap) -> Ap
 
 fn map_repository_error(error: InboxRepositoryError, headers: &HeaderMap) -> ApiError {
     match error {
+        InboxRepositoryError::RetryConflict => ApiError::conflict(
+            "ingest_changed",
+            "The ingest changed since it was loaded; refresh before retrying",
+            headers,
+        ),
+        InboxRepositoryError::RetryNotAllowed(_) => ApiError::conflict(
+            "ingest_retry_not_allowed",
+            "The ingest cannot be safely retried in its current state",
+            headers,
+        ),
         InboxRepositoryError::InvalidLimit { .. } => ApiError::bad_request(
             "invalid_limit",
             "The ingest list limit must be between 1 and 50",
@@ -595,6 +623,13 @@ struct IngestCreateRequest {
 
 fn default_requested_action() -> String {
     RequestedAction::Save.as_str().to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryIngestRequest {
+    #[serde(with = "time::serde::rfc3339")]
+    expected_updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Deserialize)]
@@ -854,6 +889,7 @@ mod tests {
         let oversized = format!("{{\"padding\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
         for (method, uri) in [
             ("POST", "/api/v1/ingests"),
+            ("POST", "/api/v1/ingests/00000000-0000-0000-0000-000000000001/retry"),
             ("POST", "/api/v1/dashboard/ingest-failures/acknowledge"),
             ("PATCH", "/api/v1/media/00000000-0000-0000-0000-000000000001"),
             ("POST", "/api/v1/posts"),

@@ -216,6 +216,7 @@ impl IngestPageResponse {
 #[derive(Debug, Serialize)]
 struct IngestListResponse {
     id: Uuid,
+    can_retry: bool,
     source_url: Option<String>,
     page_url: Option<String>,
     requested_action: RequestedAction,
@@ -236,6 +237,7 @@ impl IngestListResponse {
     fn from_item(item: &sooqa_inbox::IngestListItem) -> Self {
         Self {
             id: item.id,
+            can_retry: item.can_retry,
             source_url: item.source_url.clone(),
             page_url: item.page_url.clone(),
             requested_action: item.requested_action,

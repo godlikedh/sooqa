@@ -14,11 +14,12 @@ use sooqa_inbox::{
 };
 use sooqa_jobs::{Job, JobType};
 use sooqa_media::{
-    DownloadError, DownloadLimits, DownloadedSource, MediaWorkspace, SourceDownloader, SourceInput,
-    WorkspaceArea,
+    CommandError, DownloadError, DownloadLimits, DownloadedSource, ExternalCommand,
+    ExternalCommandOutput, ExternalCommandRunner, FfprobeAdapter, MediaWorkspace, SourceDownloader,
+    SourceInput, WorkspaceArea,
 };
 use sooqa_persistence::{Database, JobSettlement};
-use sooqa_worker::{download_source_handler, inspect_source_handler};
+use sooqa_worker::{download_source_handler, inspect_source_handler, probe_asset_handler};
 use tokio::fs;
 use uuid::Uuid;
 
@@ -139,6 +140,77 @@ async fn download_uses_matching_durable_inspection_snapshot(pool: sqlx::PgPool) 
     let workspace = MediaWorkspace::create(&work_root, ingest.workspace_id).await.unwrap();
     let source_path = workspace.path(WorkspaceArea::Source, "source.bin").unwrap();
     assert_eq!(fs::read(source_path).await.unwrap(), b"synthetic media bytes");
+    fs::remove_dir_all(work_root).await.unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires PostgreSQL"]
+async fn retried_download_uses_fresh_workspace_that_probe_can_read(pool: sqlx::PgPool) {
+    let database = Database::from_pool(pool);
+    let source_url = format!("https://example.test/retry-workspace-{}", Uuid::new_v4());
+    let inspection = source_inspection(&source_url);
+    let fixture = prepare_download_job(&database, &source_url, inspection).await;
+    let original_ingest = database.inbox().find(fixture.ingest_id).await.unwrap().unwrap();
+    assert_eq!(original_ingest.workspace_id, fixture.ingest_id);
+
+    let work_root = temp_work_root("retry-workspace");
+    let old_workspace =
+        MediaWorkspace::create(&work_root, original_ingest.workspace_id).await.unwrap();
+    let old_source_path = old_workspace.path(WorkspaceArea::Source, "source.bin").unwrap();
+    // Keep the same length as the downloader fixture so an incorrect write to
+    // the old workspace could appear successful and only fail at the probe.
+    let old_source_bytes = vec![b'o'; b"synthetic media bytes".len()];
+    fs::write(&old_source_path, &old_source_bytes).await.unwrap();
+
+    let retry_workspace_id = Uuid::now_v7();
+    assert_ne!(retry_workspace_id, fixture.ingest_id);
+    sqlx::query("UPDATE ingests SET workspace_id = $2 WHERE id = $1")
+        .bind(fixture.ingest_id)
+        .bind(retry_workspace_id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+
+    let download_job = claim_download_job(&database).await;
+    assert_eq!(download_job.id, fixture.download_job_id);
+    let download_handler = download_source_handler(
+        database.inbox(),
+        work_root.clone(),
+        Arc::new(fixture.downloader.clone()),
+        DownloadLimits::default(),
+    );
+    download_handler(download_job).await.unwrap();
+
+    let retry_workspace = MediaWorkspace::create(&work_root, retry_workspace_id).await.unwrap();
+    let retry_source_path = retry_workspace.path(WorkspaceArea::Source, "source.bin").unwrap();
+    assert_eq!(fs::read(&retry_source_path).await.unwrap(), b"synthetic media bytes");
+    assert_eq!(fs::read(&old_source_path).await.unwrap(), old_source_bytes);
+
+    let probe_runner = RecordingProbeRunner::default();
+    let probe_handler = probe_asset_handler(
+        database.inbox(),
+        work_root.clone(),
+        FfprobeAdapter::with_runner(
+            "ffprobe",
+            Duration::from_secs(5),
+            64 * 1024,
+            Arc::new(probe_runner.clone()),
+        ),
+    );
+    let probe_job = database
+        .jobs()
+        .claim_next("retry-workspace-prober", Duration::from_secs(30), &[JobType::ProbeAsset])
+        .await
+        .unwrap()
+        .expect("download should enqueue the probe job");
+    probe_handler(probe_job.clone()).await.unwrap();
+
+    assert_eq!(probe_runner.input_paths(), vec![retry_source_path]);
+    let probed_ingest = database.inbox().find(fixture.ingest_id).await.unwrap().unwrap();
+    assert_eq!(probed_ingest.workspace_id, retry_workspace_id);
+    assert_eq!(probed_ingest.status, IngestStatus::Normalizing);
+    assert_eq!(job_state(&database, probe_job.id).await, "succeeded");
+
     fs::remove_dir_all(work_root).await.unwrap();
 }
 
@@ -358,4 +430,32 @@ async fn job_state(database: &Database, job_id: Uuid) -> String {
         .fetch_one(database.pool())
         .await
         .unwrap()
+}
+
+#[derive(Clone, Default)]
+struct RecordingProbeRunner {
+    input_paths: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl RecordingProbeRunner {
+    fn input_paths(&self) -> Vec<PathBuf> {
+        self.input_paths.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ExternalCommandRunner for RecordingProbeRunner {
+    async fn run(&self, command: ExternalCommand) -> Result<ExternalCommandOutput, CommandError> {
+        let input_path =
+            command.args().last().expect("ffprobe command should include its input path").clone();
+        self.input_paths.lock().unwrap().push(PathBuf::from(input_path));
+        Ok(ExternalCommandOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: br#"{"format":{"format_name":"png_pipe","size":"21"},"streams":[]}"#.to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
+    }
 }

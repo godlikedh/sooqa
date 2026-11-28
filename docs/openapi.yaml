@@ -151,6 +151,40 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/ingests/{id}/retry:
+    post:
+      tags: [ingest]
+      operationId: retryIngest
+      summary: Retry an eligible failed ingest
+      description: >-
+        Checks the current revision and retry eligibility, preserves the ingest ID,
+        source and requested action, and starts a fresh workspace and durable pipeline.
+        Old terminal jobs are retained. Repeated or stale requests return 409 without
+        enqueueing duplicate work. Active work, permanent failures and ingests linked
+        to storage or publication effects cannot be restarted by this command.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IngestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetryIngestRequest'
+      responses:
+        '202':
+          description: Retry accepted; source processing was queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestResponse'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/ingests/{id}/force-save:
     post:
       tags: [ingest]
@@ -816,6 +850,12 @@ components:
       additionalProperties: false
       properties:
         media_id: { type: string, format: uuid }
+    RetryIngestRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_updated_at]
+      properties:
+        expected_updated_at: { type: string, format: date-time }
     IngestAcceptedResponse:
       type: object
       required: [id, status, requested_action, requested_publish_at, requested_post_caption, requested_channel_id, links]
@@ -839,9 +879,12 @@ components:
         next_cursor: { type: string, nullable: true }
     IngestListItem:
       type: object
-      required: [id, requested_action, status, created_at, updated_at]
+      required: [id, requested_action, status, created_at, updated_at, can_retry]
       properties:
         id: { type: string, format: uuid }
+        can_retry:
+          type: boolean
+          description: Whether this failed ingest currently qualifies for a guarded retry; rechecked on submission.
         source_url: { type: string, nullable: true }
         page_url: { type: string, nullable: true }
         requested_action: { type: string, enum: [save, queue, post_now] }

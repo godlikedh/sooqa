@@ -147,6 +147,7 @@ async fn force_save_reconstructs_url_after_workspace_cleanup(pool: sqlx::PgPool)
 
     let resumed = database.inbox().force_save(ingest.ingest.id).await.unwrap();
     assert!(resumed.resumed);
+    assert_ne!(resumed.ingest.workspace_id, ingest.ingest.workspace_id);
     let replay = database.inbox().force_save(ingest.ingest.id).await.unwrap();
     assert!(!replay.resumed);
     assert_eq!(replay.ingest.status, IngestStatus::Queued);
@@ -179,7 +180,8 @@ async fn force_save_reconstructs_url_after_workspace_cleanup(pool: sqlx::PgPool)
         .expect("force-save download job should be claimable");
     download_handler(download_job).await.unwrap();
 
-    let workspace = MediaWorkspace::create(&work_root, ingest.ingest.id).await.unwrap();
+    assert!(!fs::try_exists(&source_path).await.unwrap(), "the old workspace stays removed");
+    let workspace = MediaWorkspace::create(&work_root, resumed.ingest.workspace_id).await.unwrap();
     let source_path = workspace.path(WorkspaceArea::Source, "source.bin").unwrap();
     assert_eq!(fs::read(&source_path).await.unwrap(), b"reconstructed");
     assert_eq!(source.inspection_calls.load(Ordering::Relaxed), 1);

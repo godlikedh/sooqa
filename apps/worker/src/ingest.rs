@@ -36,7 +36,7 @@ impl TelegramSourceDownloader for sooqa_telegram::TeloxideApi {
     async fn download_file(&self, file_id: &str, destination: &Path) -> Result<(), HandlerFailure> {
         TelegramApi::download_file(self, file_id, destination).await.map_err(|error| {
             if <sooqa_telegram::TeloxideApi as TelegramApi>::is_retryable_error(&error) {
-                HandlerFailure::retryable("telegram_source_download", error.to_string())
+                HandlerFailure::retryable("telegram_source_download_transient", error.to_string())
             } else {
                 HandlerFailure::permanent("telegram_source_download", error.to_string())
             }
@@ -533,7 +533,7 @@ async fn download_source(
         }
     };
 
-    let workspace = match MediaWorkspace::create(work_root, ingest_request_id).await {
+    let workspace = match MediaWorkspace::create(work_root, request.workspace_id).await {
         Ok(workspace) => workspace,
         Err(error) => {
             return fail_download(

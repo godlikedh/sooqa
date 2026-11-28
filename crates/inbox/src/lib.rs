@@ -1040,6 +1040,7 @@ pub struct IngestCursor {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct IngestListItem {
     pub id: Uuid,
+    pub can_retry: bool,
     pub source_url: Option<String>,
     pub page_url: Option<String>,
     pub requested_action: RequestedAction,
@@ -1104,6 +1105,33 @@ impl Ingest {
         Ok(())
     }
 
+    /// Whether this failed ingest has a known transient failure that the
+    /// administrator may safely retry from its durable source.
+    ///
+    /// This is only the domain-level eligibility check. Persistence also
+    /// fences the current revision and rejects live jobs or existing posts.
+    pub fn can_retry(&self) -> bool {
+        if !ingest_failure_can_retry(
+            self.kind,
+            self.status,
+            self.media_id,
+            self.error_code.as_deref(),
+            self.error_message.as_deref(),
+        ) {
+            return false;
+        }
+
+        match self.kind {
+            IngestKind::Url => !self.source_url.trim().is_empty(),
+            IngestKind::TelegramMessage => self
+                .input_data()
+                .ok()
+                .and_then(|data| data.source.telegram_file_id)
+                .is_some_and(|file_id| !file_id.trim().is_empty()),
+            IngestKind::Upload => false,
+        }
+    }
+
     /// Decode the durable stage data through the single envelope boundary.
     /// Legacy rows are upgraded in memory and become canonical on the next
     /// state mutation.
@@ -1115,6 +1143,153 @@ impl Ingest {
         self.original_input = data.encode()?;
         Ok(())
     }
+}
+
+/// Domain-level allowlist shared by full ingest records and bounded admin
+/// list items. Ambiguous storage/publication states are excluded by requiring
+/// a terminal pre-storage ingest with a supported durable source.
+pub fn ingest_failure_can_retry(
+    kind: IngestKind,
+    status: IngestStatus,
+    media_id: Option<Uuid>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+) -> bool {
+    if status != IngestStatus::FailedTerminal
+        || media_id.is_some()
+        || !matches!(kind, IngestKind::Url | IngestKind::TelegramMessage)
+    {
+        return false;
+    }
+
+    let (Some(error_code), Some(error_message)) = (error_code, error_message) else {
+        return false;
+    };
+
+    match error_code {
+        // The mirror summary stores a bounded class/status for each attempted
+        // host. One retryable DNS or upstream response is enough to make a
+        // fresh inspection useful, even when another mirror returned 403/404.
+        "two_ch_mirrors_exhausted" => retryable_two_ch_mirror_failure(error_message),
+        "upstream_http_status" => retryable_http_status_message(error_message),
+        "telegram_source_download_transient" => kind == IngestKind::TelegramMessage,
+        "dns_resolution"
+        | "ytdlp_timeout"
+        | "ytdlp_upstream"
+        | "ytdlp_media_forbidden"
+        | "probe_timeout"
+        | "fingerprint_timeout"
+        | "normalize_timeout" => true,
+        "http_request" | "http_stream" => transient_network_error_message(error_message),
+        // The final normalization timeout is currently stored under the
+        // generic `normalize` class. Recognize only the stable command timeout
+        // display form; deterministic normalization errors remain excluded.
+        "normalize" => normalization_timeout_message(error_message),
+        "fingerprint_failed" => error_message
+            .strip_prefix("could not run ffmpeg for frame extraction: ")
+            .is_some_and(command_timeout_message),
+        _ => false,
+    }
+}
+
+fn retryable_two_ch_mirror_failure(message: &str) -> bool {
+    let Some(attempts) =
+        message.strip_prefix("all 2ch mirrors failed (").and_then(|value| value.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let expected_hosts = ["2ch.org", "2ch.su", "2ch.life"];
+    let reasons = attempts.split(", ").collect::<Vec<_>>();
+    if reasons.len() != expected_hosts.len() {
+        return false;
+    }
+
+    let mut saw_transient_failure = false;
+    for (reason, expected_host) in reasons.into_iter().zip(expected_hosts) {
+        let Some((host, failure)) = reason.split_once('=') else {
+            return false;
+        };
+        if host != expected_host {
+            return false;
+        }
+        match failure {
+            // These classes can only reach the aggregate after the mirror
+            // adapter has checked DownloadError::is_retryable().
+            "dns_resolution" | "http_request" | "http_stream" => {
+                saw_transient_failure = true;
+            }
+            _ => {
+                if let Some(status) = failure.strip_prefix("upstream_http_status:") {
+                    let Ok(status) = status.parse::<u16>() else {
+                        return false;
+                    };
+                    if retryable_http_status(status) {
+                        saw_transient_failure = true;
+                    } else if !(400..600).contains(&status) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_transient_failure
+}
+
+fn retryable_http_status_message(message: &str) -> bool {
+    let Some(status) = message.strip_prefix("source returned HTTP status ") else {
+        return false;
+    };
+    status.parse::<u16>().is_ok_and(retryable_http_status)
+}
+
+fn retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429) || (500..600).contains(&status)
+}
+
+fn transient_network_error_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "timeout",
+        "timed out",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "failed to connect",
+        "could not connect",
+        "connect error",
+        "tcp connect error",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
+}
+
+fn normalization_timeout_message(message: &str) -> bool {
+    let Some(command_error) = message
+        .strip_prefix("ffmpeg command failed: ")
+        .or_else(|| message.strip_prefix("ffprobe command failed: "))
+    else {
+        return false;
+    };
+    command_timeout_message(command_error)
+}
+
+fn command_timeout_message(command_error: &str) -> bool {
+    let Some(command_and_timeout) = command_error.strip_prefix("external command ") else {
+        return false;
+    };
+    let Some((program, timeout)) = command_and_timeout.rsplit_once(" timed out after ") else {
+        return false;
+    };
+    if program.is_empty() {
+        return false;
+    }
+    let duration = timeout.trim();
+    ["ns", "µs", "ms", "s", "m", "h"]
+        .into_iter()
+        .find_map(|unit| duration.strip_suffix(unit))
+        .is_some_and(|value| value.parse::<u64>().is_ok())
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Error)]
@@ -1905,5 +2080,131 @@ mod tests {
             Ingest::from_submission(Uuid::now_v7(), &submission),
             Err(IngestDataError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn retry_eligibility_allows_only_known_transient_pre_storage_failures() {
+        let can_retry = |kind, status, media_id, error_code, error_message| {
+            ingest_failure_can_retry(kind, status, media_id, Some(error_code), Some(error_message))
+        };
+
+        assert!(can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "two_ch_mirrors_exhausted",
+            "all 2ch mirrors failed (2ch.org=dns_resolution, 2ch.su=upstream_http_status:404, 2ch.life=upstream_http_status:403)"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "two_ch_mirrors_exhausted",
+            "all 2ch mirrors failed (2ch.org=upstream_http_status:404, 2ch.su=upstream_http_status:403, 2ch.life=upstream_http_status:403)"
+        ));
+        assert!(can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "upstream_http_status",
+            "source returned HTTP status 503"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "upstream_http_status",
+            "source returned HTTP status 404"
+        ));
+        assert!(can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "normalize",
+            "ffmpeg command failed: external command ffmpeg timed out after 300s"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "normalize",
+            "ffmpeg exited unsuccessfully with status Some(1): invalid statistics"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "fingerprint_failed",
+            "frame output sequence has 2 files; expected 5"
+        ));
+        assert!(can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "http_request",
+            "error sending request: connection refused"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "http_request",
+            "error sending request for url"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "ytdlp_auth_required",
+            "the provider requires account access"
+        ));
+        assert!(can_retry(
+            IngestKind::TelegramMessage,
+            IngestStatus::FailedTerminal,
+            None,
+            "telegram_source_download_transient",
+            "Telegram API request failed: retry after 30 seconds"
+        ));
+        assert!(!can_retry(
+            IngestKind::TelegramMessage,
+            IngestStatus::FailedTerminal,
+            None,
+            "telegram_source_download",
+            "Telegram file download failed: HTTP status 404"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedRetryable,
+            None,
+            "dns_resolution",
+            "temporary DNS failure"
+        ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            Some(Uuid::now_v7()),
+            "dns_resolution",
+            "temporary DNS failure"
+        ));
+        assert!(!can_retry(
+            IngestKind::Upload,
+            IngestStatus::FailedTerminal,
+            None,
+            "dns_resolution",
+            "temporary DNS failure"
+        ));
+    }
+
+    #[test]
+    fn ingest_retry_requires_a_durable_source_for_the_input_kind() {
+        let submission = submission("https://example.com/clip.mp4");
+        let mut ingest = Ingest::from_submission(Uuid::now_v7(), &submission).unwrap();
+        ingest.status = IngestStatus::FailedTerminal;
+        ingest.error_code = Some("dns_resolution".to_owned());
+        ingest.error_message = Some("temporary DNS failure".to_owned());
+        assert!(ingest.can_retry());
+
+        ingest.kind = IngestKind::TelegramMessage;
+        assert!(!ingest.can_retry(), "URL-only metadata is not a Telegram file source");
     }
 }

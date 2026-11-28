@@ -48,7 +48,8 @@ test("admin client keeps the token in session storage and renders backend text s
   assert.match(script, /navigator\.clipboard/);
   assert.match(script, /execCommand\("copy"\)/);
   assert.match(html, /<th>ID<\/th>/);
-  assert.match(html, /colspan="7"/);
+  assert.match(html, /<th>Retry<\/th>/);
+  assert.match(html, /colspan="8"/);
 });
 
 test("admin visual system is dark, local, and keyboard-focused", () => {
@@ -765,6 +766,140 @@ test("admin runtime paginates ingests and refreshes only the first page", async 
   runtime.tickIntervals();
   await settle();
   assert.equal(paths.at(-1), "/api/v1/ingests?limit=50");
+});
+
+test("admin runtime retries only eligible ingests with an updated-at fence and refreshes the list", async () => {
+  const retryResponse = deferred();
+  const retryCalls = [];
+  let ingestListCalls = 0;
+  const eligible = {
+    id: "11111111-1111-4111-8111-111111111111", source_url: "https://example.test/retry",
+    requested_action: "save", status: "failed_terminal", updated_at: "2026-02-01T00:00:00Z", can_retry: true,
+  };
+  const retrying = {
+    id: "22222222-2222-4222-8222-222222222222", requested_action: "save", status: "failed_retryable",
+    updated_at: "2026-02-01T00:01:00Z", can_retry: false,
+  };
+  const permanent = {
+    id: "33333333-3333-4333-8333-333333333333", requested_action: "save", status: "failed_terminal",
+    updated_at: "2026-02-01T00:02:00Z", can_retry: false,
+  };
+  const runtime = createAdminRuntime({
+    token: "secret",
+    handler: async (pathName, options) => {
+      if (options.method === "POST") {
+        retryCalls.push({ pathName, options });
+        return retryResponse.promise;
+      }
+      if (pathName === "/api/v1/ingests?limit=50") {
+        ingestListCalls += 1;
+        return jsonResponse({
+          items: ingestListCalls === 1
+            ? [eligible, retrying, permanent]
+            : [{ ...eligible, status: "queued", can_retry: false }],
+          next_cursor: null,
+        });
+      }
+      return jsonResponse({ counts: {}, attention: {} });
+    },
+  });
+  await settle();
+  runtime.window.location.hash = "#ingests";
+  runtime.dispatchWindow("hashchange");
+  await settle();
+
+  const rows = runtime.document.getElementById("ingest-rows").querySelectorAll("tr");
+  assert.equal(rows.length, 3);
+  const retryButton = buttonWithText(rows[0], "Retry");
+  assert.ok(retryButton);
+  assert.equal(retryButton.attributes.get("aria-label"), "Retry ingest 11111111…111111");
+  assert.equal(buttonWithText(rows[1], "Retry"), undefined);
+  assert.equal(buttonWithText(rows[2], "Retry"), undefined);
+
+  retryButton.dispatchEvent({ type: "click" });
+  retryButton.dispatchEvent({ type: "click" });
+  assert.equal(retryButton.disabled, true);
+  assert.equal(retryButton.attributes.get("aria-busy"), "true");
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].pathName, `/api/v1/ingests/${eligible.id}/retry`);
+  assert.equal(retryCalls[0].options.method, "POST");
+  assert.equal(retryCalls[0].options.headers.get("Authorization"), "Bearer secret");
+  assert.equal(retryCalls[0].options.headers.get("Content-Type"), "application/json");
+  assert.deepEqual(JSON.parse(retryCalls[0].options.body), { expected_updated_at: eligible.updated_at });
+
+  retryResponse.resolve(jsonResponse({
+    id: eligible.id, status: "accepted", request_id: eligible.id,
+  }, 202));
+  await settle();
+  assert.equal(ingestListCalls, 2);
+  assert.equal(buttonWithText(runtime.document.getElementById("ingest-rows"), "Retry"), undefined);
+  assert.match(runtime.document.getElementById("toast").textContent, /Ingest retry requested/);
+});
+
+test("admin runtime refreshes a stale ingest retry and shows generic request-id errors", async () => {
+  const calls = [];
+  let ingestListCalls = 0;
+  const eligible = {
+    id: "44444444-4444-4444-8444-444444444444", requested_action: "save", status: "failed_terminal",
+    updated_at: "2026-03-01T00:00:00Z", can_retry: true,
+  };
+  const runtime = createAdminRuntime({
+    token: "secret",
+    handler: async (pathName, options) => {
+      calls.push({ pathName, options });
+      if (pathName === "/api/v1/ingests?limit=50") {
+        ingestListCalls += 1;
+        return jsonResponse({
+          items: ingestListCalls === 1 ? [eligible] : [{ ...eligible, updated_at: "2026-03-01T00:01:00Z", can_retry: false }],
+          next_cursor: null,
+        });
+      }
+      if (pathName.endsWith("/retry")) {
+        return jsonResponse({ error: {
+          code: "conflict", message: "unsafe backend detail", request_id: "req-conflict-123", details: {},
+        } }, 409);
+      }
+      return jsonResponse({ counts: {}, attention: {} });
+    },
+  });
+  await settle();
+  runtime.window.location.hash = "#ingests";
+  runtime.dispatchWindow("hashchange");
+  await settle();
+
+  buttonWithText(runtime.document.getElementById("ingest-rows"), "Retry").dispatchEvent({ type: "click" });
+  await settle();
+  assert.equal(ingestListCalls, 2);
+  assert.equal(buttonWithText(runtime.document.getElementById("ingest-rows"), "Retry"), undefined);
+  const staleToast = runtime.document.getElementById("toast");
+  assert.match(staleToast.textContent, /Ingest changed before retry/);
+  assert.match(staleToast.textContent, /req-conflict-123/);
+  assert.doesNotMatch(staleToast.textContent, /unsafe backend detail/);
+  assert.equal(staleToast.className.includes("error"), true);
+
+  const failureRuntime = createAdminRuntime({
+    token: "secret",
+    handler: async (pathName) => pathName === "/api/v1/ingests?limit=50"
+      ? jsonResponse({ items: [eligible], next_cursor: null })
+      : pathName.endsWith("/retry")
+        ? jsonResponse({ error: {
+          code: "internal_error", message: "database password leaked", request_id: "req-failure-456", details: {},
+        } }, 500)
+        : jsonResponse({ counts: {}, attention: {} }),
+  });
+  await settle();
+  failureRuntime.window.location.hash = "#ingests";
+  failureRuntime.dispatchWindow("hashchange");
+  await settle();
+  const failureButton = buttonWithText(failureRuntime.document.getElementById("ingest-rows"), "Retry");
+  failureButton.dispatchEvent({ type: "click" });
+  await settle();
+  const failureToast = failureRuntime.document.getElementById("toast");
+  assert.match(failureToast.textContent, /Could not retry this ingest/);
+  assert.match(failureToast.textContent, /req-failure-456/);
+  assert.doesNotMatch(failureToast.textContent, /database password leaked/);
+  assert.equal(failureToast.className.includes("error"), true);
+  assert.equal(failureButton.disabled, false);
 });
 
 test("admin runtime keeps ingest auto-refresh single-flight", async () => {
