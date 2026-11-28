@@ -1172,6 +1172,7 @@ pub fn ingest_failure_can_retry(
         // fresh inspection useful, even when another mirror returned 403/404.
         "two_ch_mirrors_exhausted" => retryable_two_ch_mirror_failure(error_message),
         "upstream_http_status" => retryable_http_status_message(error_message),
+        "telegram_source_download_transient" => kind == IngestKind::TelegramMessage,
         "dns_resolution"
         | "ytdlp_timeout"
         | "ytdlp_upstream"
@@ -1184,6 +1185,9 @@ pub fn ingest_failure_can_retry(
         // generic `normalize` class. Recognize only the stable command timeout
         // display form; deterministic normalization errors remain excluded.
         "normalize" => normalization_timeout_message(error_message),
+        "fingerprint_failed" => error_message
+            .strip_prefix("could not run ffmpeg for frame extraction: ")
+            .is_some_and(command_timeout_message),
         _ => false,
     }
 }
@@ -1268,6 +1272,10 @@ fn normalization_timeout_message(message: &str) -> bool {
     else {
         return false;
     };
+    command_timeout_message(command_error)
+}
+
+fn command_timeout_message(command_error: &str) -> bool {
     let Some(command_and_timeout) = command_error.strip_prefix("external command ") else {
         return false;
     };
@@ -2122,6 +2130,13 @@ mod tests {
             "normalize",
             "ffmpeg exited unsuccessfully with status Some(1): invalid statistics"
         ));
+        assert!(!can_retry(
+            IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            "fingerprint_failed",
+            "frame output sequence has 2 files; expected 5"
+        ));
         assert!(can_retry(
             IngestKind::Url,
             IngestStatus::FailedTerminal,
@@ -2142,6 +2157,20 @@ mod tests {
             None,
             "ytdlp_auth_required",
             "the provider requires account access"
+        ));
+        assert!(can_retry(
+            IngestKind::TelegramMessage,
+            IngestStatus::FailedTerminal,
+            None,
+            "telegram_source_download_transient",
+            "Telegram API request failed: retry after 30 seconds"
+        ));
+        assert!(!can_retry(
+            IngestKind::TelegramMessage,
+            IngestStatus::FailedTerminal,
+            None,
+            "telegram_source_download",
+            "Telegram file download failed: HTTP status 404"
         ));
         assert!(!can_retry(
             IngestKind::Url,

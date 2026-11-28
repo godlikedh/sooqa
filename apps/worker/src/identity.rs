@@ -1192,6 +1192,13 @@ mod tests {
         let exhausted = map_fingerprint_error(&running_compute_job(5, 5), timeout_error());
         assert!(!exhausted.retryable);
         assert_eq!(exhausted.class, "fingerprint_failed");
+        assert!(sooqa_inbox::ingest_failure_can_retry(
+            sooqa_inbox::IngestKind::Url,
+            IngestStatus::FailedTerminal,
+            None,
+            Some(&exhausted.class),
+            Some(&exhausted.message),
+        ));
     }
 
     #[test]

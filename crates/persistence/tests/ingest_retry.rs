@@ -297,14 +297,14 @@ async fn telegram_retry_preserves_its_durable_file_and_queues_probe(pool: sqlx::
     .unwrap();
     let ingest = database.inbox().create_ingest(submission).await.unwrap().ingest;
     sqlx::query(
-        "UPDATE ingests SET state = 'failed_terminal', error_code = 'probe_timeout', error_message = 'ffprobe command failed: external command ffprobe timed out after 300s', completed_at = now(), updated_at = now() WHERE id = $1",
+        "UPDATE ingests SET state = 'failed_terminal', error_code = 'telegram_source_download_transient', error_message = 'Telegram API request failed: retry after 30 seconds', completed_at = now(), updated_at = now() WHERE id = $1",
     )
     .bind(ingest.id)
     .execute(database.pool())
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE queue.jobs SET state = 'failed', attempt_count = max_attempts, error_class = 'probe_timeout', error_message = 'ffprobe command failed: external command ffprobe timed out after 300s', completed_at = now(), updated_at = now() WHERE kind = 'probe_asset' AND payload->>'ingest_id' = $1",
+        "UPDATE queue.jobs SET state = 'failed', attempt_count = max_attempts, error_class = 'telegram_source_download_transient', error_message = 'Telegram API request failed: retry after 30 seconds', completed_at = now(), updated_at = now() WHERE kind = 'probe_asset' AND payload->>'ingest_id' = $1",
     )
     .bind(ingest.id.to_string())
     .execute(database.pool())
